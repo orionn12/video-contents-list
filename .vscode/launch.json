@@ -1,0 +1,20 @@
+﻿
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Streamlit: アニメ管理ダッシュボード",
+            "type": "debugpy",
+            "request": "launch",
+            "module": "streamlit",
+            "args": [
+                "run",
+                "${file}",
+                "--server.port",
+                "8501"
+            ],
+            "jit": true
+        }
+    ]
+}
+
