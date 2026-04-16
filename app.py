@@ -10,6 +10,8 @@ import requests
 import hashlib
 import re
 from playwright.async_api import async_playwright
+import base64
+
 
 # --- セキュリティについて ---
 # YouTubeの動画特定に使用しているPlaywrightは、常に「シークレットモード」と同様の
@@ -54,8 +56,33 @@ st.markdown("""
         color: #ffc107;
         font-weight: bold;
     }
+    /* 標準の画像拡大ボタンを非表示にする */
+    button[title="Enlarge image"] {
+        display: none !important;
+    }
+    /* 画像ボタン（カスタム）のスタイル */
+    div[data-testid="stColumn"] button.img-btn {
+        padding: 0 !important;
+        border: none !important;
+        background: none !important;
+        width: 100% !important;
+        transition: transform 0.2s ease-in-out;
+    }
+    div[data-testid="stColumn"] button.img-btn:hover {
+        transform: scale(1.05); /* ほんの少し浮かび上がる演出 */
+    }
+    /* ダイアログ内の画像ボタン（全画面クリック用） */
+    div[data-testid="stDialog"] button.zoom-close-btn {
+        padding: 0 !important;
+        border: none !important;
+        background: none !important;
+        width: 100% !important;
+        display: flex;
+        justify-content: center;
+    }
 </style>
 """, unsafe_allow_html=True)
+
 
 
 # --- データ保存・読み込み関数 ---
@@ -69,10 +96,45 @@ def load_data():
     return []
 
 def save_data(new_data):
-    # 要望に基づき、取得ごとに既存データをクリアして新しいデータのみを保存
+    # 取得ごとに既存データをクリアして新しいデータのみを保存
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(new_data, f, ensure_ascii=False, indent=2)
     return len(new_data), 0
+
+@st.cache_data
+def get_image_base64(path):
+    """ローカル画像をBase64文字列に変換する（キャッシュ付き）"""
+    if not path or not os.path.exists(path):
+        return ""
+    try:
+        with open(path, "rb") as f:
+            return base64.b64encode(f.read()).decode()
+    except:
+        return ""
+
+def render_zoomable_image(img_b64, height=155):
+    """画像サムネイルを表示。クリック時に親ページへpostMessageで通知する"""
+    if not img_b64:
+        st.write("📷 No Image")
+        return
+
+    import streamlit.components.v1 as components
+    components.html(f"""
+    <style>
+        body {{ margin:0; padding:0; background:transparent; overflow:hidden; }}
+        img {{
+            width: 100%;
+            display: block;
+            cursor: zoom-in;
+            border-radius: 4px;
+            transition: opacity 0.2s;
+        }}
+        img:hover {{ opacity: 0.72; }}
+    </style>
+    <img src="data:image/jpeg;base64,{img_b64}"
+         onclick="window.parent.postMessage({{type:'zoomImage', src:this.src}}, '*')" />
+    """, height=height, scrolling=False)
+
 
 
 # --- スクレイピング関数 (Playwright / asyncio) ---
@@ -279,16 +341,14 @@ def cleanup_images():
 def main():
     # -- 起動時のクリーンアップ (初回のみ実行) --
     if "app_initialized" not in st.session_state:
+        # ご要望通り、初期起動時はデータをクリアします
         if os.path.exists(DATA_FILE):
             try:
                 os.remove(DATA_FILE)
             except:
                 pass
-        # 画像もクリア
         cleanup_images()
-        
         st.session_state.app_initialized = True
-        st.session_state.selected_movie = None
         
     # -- データ取得 --
     data = load_data()
@@ -318,7 +378,6 @@ def main():
                 if new_data:
                     added, updated = save_data(new_data)
                     st.success(f"取得完了: 新規 {added} 件 / 更新 {updated} 件")
-                    st.session_state.selected_movie = None
                     st.session_state.expander_open = False # 検索完了後に閉じる
                     st.rerun()
                 else:
@@ -333,88 +392,103 @@ def main():
 
     # メンテナンス機能は削除されました
             
-    # -- 左右2ペインのレイアウト --
-    left_col, right_col = st.columns([1.2, 1.5], gap="large")
+    # --- 親ページにグローバルモーダルをiframe経由で注入（height=0で不可視）---
+    import streamlit.components.v1 as components
+    components.html("""
+    <script>
+    (function() {
+        var parent = window.parent;
+        var pdoc   = parent.document;
 
-    # --- データの表示 ---
-    # フィルタリング機能は削除し、現在のデータファイルをそのまま表示（取得時にリセットされるため）
-    
-    # ----- 左側: 一覧 -----
-    with left_col:
-        st.subheader("📋 作品一覧")
-        
-        # 簡易的なテーブルリスト表示
-        st.markdown(f"**全 {len(df)} 作品**")
-        
-        # 高さが伸びすぎるのを防ぐためのコンテナ (高さを400に抑えて全体を上に寄せる)
-        list_container = st.container(height=450)
-        with list_container:
-            for idx, row in df.iterrows():
-                # カード風のボタン表示
-                disp_title = row['title']
-                disp_rating = row['rating']
-                
-                # 選択状態のハイライト
-                btn_type = "primary" if st.session_state.selected_movie and st.session_state.selected_movie['title'] == disp_title else "secondary"
-                
-                if st.button(f"⭐{disp_rating} | {disp_title}", key=f"btn_{idx}", use_container_width=True, type=btn_type):
-                    st.session_state.selected_movie = row.to_dict()
-                    st.rerun()
+        // 二重登録防止
+        if (pdoc.getElementById('zoomModal')) return;
 
-    # ----- 右側: 詳細レイアウト -----
-    with right_col:
-        selected = st.session_state.selected_movie
+        // モーダルDIV を親のbodyに追加
+        var modal = pdoc.createElement('div');
+        modal.id = 'zoomModal';
+        modal.style.cssText = [
+            'display:none','position:fixed','inset:0',
+            'background:rgba(0,0,0,0.88)',
+            'z-index:2147483647',
+            'justify-content:center','align-items:center',
+            'cursor:zoom-out'
+        ].join(';');
+        modal.addEventListener('click', function() {
+            modal.style.display = 'none';
+        });
+
+        var hint = pdoc.createElement('span');
+        hint.textContent = '✕  クリックして閉じる';
+        hint.style.cssText = [
+            'position:fixed','top:16px','right:24px',
+            'color:#fff','font-size:16px',
+            'font-family:sans-serif','opacity:0.85',
+            'user-select:none','pointer-events:none'
+        ].join(';');
+
+        var img = pdoc.createElement('img');
+        img.id = 'zoomModalImg';
+        img.style.cssText = [
+            'max-height:90vh','max-width:90vw',
+            'border-radius:8px',
+            'box-shadow:0 8px 48px rgba(0,0,0,0.95)'
+        ].join(';');
+        img.addEventListener('click', function(e) {
+            modal.style.display = 'none';
+        });
+
+        modal.appendChild(hint);
+        modal.appendChild(img);
+        pdoc.body.appendChild(modal);
+
+        // postMessage リスナーを親ウィンドウに登録
+        parent.addEventListener('message', function(e) {
+            if (e.data && e.data.type === 'zoomImage') {
+                img.src = e.data.src;
+                modal.style.display = 'flex';
+            }
+        });
+    })();
+    </script>
+    """, height=0)
+
+    # --- データの表示 (アコーディオン型リスト) ---
+    st.subheader("📋 作品一覧")
+    st.markdown(f"**全 {len(df)} 作品**")
+
+    # リスト表示領域
+    for idx, row in df.iterrows():
+        disp_title = row['title']
+        disp_rating = row['rating']
         
-        if selected:
-            # 詳細エリア内を2カラムに分割 (左:画像, 右:情報)
-            det_img_col, det_info_col = st.columns([1, 1.5], gap="medium")
+        with st.container(border=True):
+            # 画像をさらに小さくし、右端にボタン用のカラムを追加 (画像1: 情報7: ボタン2.5の比率)
+            det_img_col, det_info_col, det_btn_col = st.columns([1, 7, 2.5], gap="medium")
             
             with det_img_col:
-                # 作品画像の表示 (ローカルキャッシュ)
-                if selected.get("image_url") and os.path.exists(selected["image_url"]):
-                    st.image(selected["image_url"], use_container_width=True)
-                elif selected.get("image_url"):
-                    st.image(selected["image_url"], use_container_width=True)
+                img_path = row.get("image_url")
+                img_b64 = get_image_base64(img_path) if img_path else ""
+                render_zoomable_image(img_b64)
+
             
             with det_info_col:
-                # タイトル
-                st.markdown(f"## {selected['title']}")
+                st.markdown(f"##### **{disp_title}**")
+                st.markdown(f"⭐ **{disp_rating}** &nbsp;&nbsp;|&nbsp;&nbsp; 🗓️ **公開日:** {row['release_date']}")
+                st.markdown("**📖 あらすじ**", unsafe_allow_html=True)
+                st.write(row['synopsis'])
                 
-                # 公開日・評価
-                st.markdown(f"🗓️ 公開日: {selected['release_date']}　|　<span class='rating-star'>⭐ 評価: {selected['rating']}</span>", unsafe_allow_html=True)
-                
-                # あらすじ (カード枠なしでシンプルに)
-                st.markdown("<br>**📖 あらすじ**", unsafe_allow_html=True)
-                st.write(selected['synopsis'])
-                
-                st.markdown("<br>", unsafe_allow_html=True)
-                
-                # アクションボタンを縦に並べる
-                # PrimeVideo
-                if selected.get('vod_link') and 'amazon' in selected['vod_link'].lower():
-                    if st.button("Prime Video で開く 🛒", use_container_width=True, type="primary"):
-                        webbrowser.open_new(selected['vod_link'])
+            with det_btn_col:
+                # Googleボタンを廃止し、残りのボタンを縦に並べる
+                if row.get('vod_link') and 'amazon' in str(row['vod_link']).lower():
+                    if st.button("Prime Video 🛒", key=f"pv_{idx}", use_container_width=True, type="primary"):
+                        webbrowser.open_new(row['vod_link'])
                 else:
-                    st.button("Prime Video 配信なし", use_container_width=True, disabled=True)
+                    st.button("Prime Video なし", key=f"pv_{idx}", use_container_width=True, disabled=True)
                 
-                # YouTube
-                if st.button("YouTube で検索 🔍", use_container_width=True):
+                if st.button("YouTube検索 🔍", key=f"yt_{idx}", use_container_width=True):
                     import urllib.parse
-                    q = urllib.parse.quote(f"{selected['title']} 公式 PV")
+                    q = urllib.parse.quote(f"{row['title']} 公式 PV")
                     webbrowser.open_new(f"https://www.youtube.com/results?search_query={q}")
-                
-                # Google
-                if st.button("Google で検索 🌐", use_container_width=True):
-                    import urllib.parse
-                    q = urllib.parse.quote(f"アニメ {selected['title']} 公式 PV")
-                    webbrowser.open_new(f"https://www.google.com/search?q={q}")
-                    
-        else:
-            st.markdown("""
-            <div style="height: 300px; display: flex; align-items: center; justify-content: center; border: 2px dashed #ccc; border-radius: 10px; color: #888;">
-                左側のリストから作品を選択してください
-            </div>
-            """, unsafe_allow_html=True)
 
 if __name__ == "__main__":
     main()
