@@ -42,9 +42,64 @@ st.set_page_config(
 st.markdown("""
 <style>
     .main .block-container {
-        padding-top: 0rem;
+        padding-top: 0.5rem;
         padding-bottom: 0rem;
-        max-width: 95%;
+        max-width: 1100px; /* 全体をスリム化して画像の隙間を埋める */
+        margin: 0 auto;
+    }
+    /* --- 隙間ゼロのプロフェッショナル・カードレイアウト --- */
+    .anime-card-marker { display: none; }
+    
+    /* アニメカードのみ、外枠のパディングをゼロにして画像を左・上下に密着させる */
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.anime-card-marker) {
+        padding: 0 !important;
+        overflow: hidden !important; 
+    }
+    
+    /* 第一カラム（画像）の幅を明確に固定し、背景を暗くしてポスター感を出す */
+    div[data-testid="stHorizontalBlock"]:has(.anime-card-marker) > div:nth-child(1) {
+        min-width: 145px !important;
+        max-width: 145px !important;
+        width: 145px !important;
+        flex: 0 0 145px !important;
+        background-color: #111;
+    }
+    
+    /* 情報カラムとボタンカラムに手動で余白を足してテキストの窮屈さを防ぐ */
+    div[data-testid="stHorizontalBlock"]:has(.anime-card-marker) > div:nth-child(2) {
+        padding-top: 1.2rem !important;
+        padding-bottom: 1.2rem !important;
+        padding-left: 0.8rem !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.anime-card-marker) > div:nth-child(3) {
+        padding: 1.2rem 1.2rem 1.2rem 0 !important;
+    }
+    
+    /* --- スペースを有効活用する強弱の効いたタイポグラフィ --- */
+    .anime-title {
+        font-size: 2.3rem !important; /* さらに大きくしてインパクトを最大化 */
+        font-weight: 850;
+        margin-top: 0;
+        margin-bottom: 0.5rem !important;
+        line-height: 1.2;
+        color: #fff;
+    }
+    .anime-meta {
+        font-size: 1.25rem; /* メタデータもさらに拡大 */
+        color: #ccc;
+        margin-bottom: 0.8rem;
+    }
+    .synopsis-text {
+        font-size: 1.25rem !important; /* あらすじも読みやすく拡大 */
+        line-height: 1.5 !important;
+        color: #ddd;
+        display: -webkit-box;
+        -webkit-line-clamp: 4; /* 文字が大きくなった分、4行に調整して収まりを良くする */
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+    }
+    .stMarkdown p {
+        margin-bottom: 0.3rem !important;
     }
     .info-card {
         background-color: #f0f2f6;
@@ -112,7 +167,7 @@ def get_image_base64(path):
     except:
         return ""
 
-def render_zoomable_image(img_b64, height=155):
+def render_zoomable_image(img_b64, height=210):
     """画像サムネイルを表示。クリック時に親ページへpostMessageで通知する"""
     if not img_b64:
         st.write("📷 No Image")
@@ -124,15 +179,22 @@ def render_zoomable_image(img_b64, height=155):
         body {{ margin:0; padding:0; background:transparent; overflow:hidden; }}
         img {{
             width: 100%;
+            height: 100%;
+            max-height: {height}px;
+            object-fit: cover; /* 枠にぴったり合わせる */
             display: block;
             cursor: zoom-in;
-            border-radius: 4px;
-            transition: opacity 0.2s;
+            background-color: transparent;
+            transition: opacity 0.3s ease, transform 0.3s ease;
         }}
-        img:hover {{ opacity: 0.72; }}
+        img:hover {{ 
+            opacity: 0.8;
+        }}
     </style>
-    <img src="data:image/jpeg;base64,{img_b64}"
-         onclick="window.parent.postMessage({{type:'zoomImage', src:this.src}}, '*')" />
+    <div style="display: flex; justify-content: center; align-items: center; height: {height}px; width: 100%;">
+        <img src="data:image/jpeg;base64,{img_b64}"
+             onclick="window.parent.postMessage({{type:'zoomImage', src:this.src}}, '*')" />
+    </div>
     """, height=height, scrolling=False)
 
 
@@ -355,115 +417,114 @@ def main():
     df = pd.DataFrame(data) if data else pd.DataFrame(columns=["title", "release_date", "rating", "synopsis", "vod_link"])
 
     # -- 上部コントロールバー --
-    if "expander_open" not in st.session_state:
-        st.session_state.expander_open = True
-        
-    with st.expander("🌐 新規データ取得", expanded=st.session_state.expander_open):
-        with st.form("scrape_form"):
-            col1, col2, col3 = st.columns([1, 1, 2])
-            with col1:
-                target_year = st.number_input("取得する年", min_value=1950, max_value=2050, value=2025)
-            with col2:
-                target_category = st.selectbox("カテゴリ", ["アニメ", "映画", "ドラマ"])
-            with col3:
-                st.write("") # スペース調整用
-                st.write("")
-                submit_btn = st.form_submit_button("取得開始 🚀")
-                
-            if submit_btn:
-                # 検索開始前に古い画像をクリア
-                cleanup_images()
-                
-                new_data = run_scraping(target_year, target_category)
-                if new_data:
-                    added, updated = save_data(new_data)
-                    st.success(f"取得完了: 新規 {added} 件 / 更新 {updated} 件")
-                    st.session_state.expander_open = False # 検索完了後に閉じる
-                    st.rerun()
-                else:
-                    st.warning("データが取得できませんでした。セレクタやページ構造を確認してください。")
-
-    # st.divider() は削除 (上に詰めるため)
-
-    # -- 情報が無い場合 --
-    if df.empty:
-        st.info("データがありません。上のパネルからスクレイピングを実行してデータを取得してください。")
-        return
-
-    # メンテナンス機能は削除されました
+    # -- メインコンテンツを単一のコンテナにまとめて幅を揃える --
+    with st.container():
+        # -- 上部コントロールバー --
+        if "expander_open" not in st.session_state:
+            st.session_state.expander_open = True
             
-    # --- 親ページにグローバルモーダルをiframe経由で注入（height=0で不可視）---
-    import streamlit.components.v1 as components
-    components.html("""
-    <script>
-    (function() {
-        var parent = window.parent;
-        var pdoc   = parent.document;
+        with st.expander("🌐 新規データ取得", expanded=st.session_state.expander_open):
+            with st.form("scrape_form"):
+                col1, col2, col3 = st.columns([1, 1, 2])
+                with col1:
+                    target_year = st.number_input("取得する年", min_value=1950, max_value=2050, value=2025)
+                with col2:
+                    target_category = st.selectbox("カテゴリ", ["アニメ", "映画", "ドラマ"])
+                with col3:
+                    st.write("") # スペース調整用
+                    st.write("")
+                    submit_btn = st.form_submit_button("取得開始 🚀")
+                    
+                if submit_btn:
+                    # 検索開始前に古い画像をクリア
+                    cleanup_images()
+                    
+                    new_data = run_scraping(target_year, target_category)
+                    if new_data:
+                        added, updated = save_data(new_data)
+                        st.success(f"取得完了: 新規 {added} 件 / 更新 {updated} 件")
+                        st.session_state.expander_open = False # 検索完了後に閉じる
+                        st.rerun()
+                    else:
+                        st.warning("データが取得できませんでした。セレクタやページ構造を確認してください。")
 
-        // 二重登録防止
-        if (pdoc.getElementById('zoomModal')) return;
+        if df.empty:
+            st.info("データがありません。上のパネルからスクレイピングを実行してデータを取得してください。")
+            return
 
-        // モーダルDIV を親のbodyに追加
-        var modal = pdoc.createElement('div');
-        modal.id = 'zoomModal';
-        modal.style.cssText = [
-            'display:none','position:fixed','inset:0',
-            'background:rgba(0,0,0,0.88)',
-            'z-index:2147483647',
-            'justify-content:center','align-items:center',
-            'cursor:zoom-out'
-        ].join(';');
-        modal.addEventListener('click', function() {
-            modal.style.display = 'none';
-        });
+        # --- 親ページにグローバルモーダルをiframe経由で注入（height=0で不可視）---
+        import streamlit.components.v1 as components
+        components.html("""
+        <script>
+        (function() {
+            var parent = window.parent;
+            var pdoc   = parent.document;
 
-        var hint = pdoc.createElement('span');
-        hint.textContent = '✕  クリックして閉じる';
-        hint.style.cssText = [
-            'position:fixed','top:16px','right:24px',
-            'color:#fff','font-size:16px',
-            'font-family:sans-serif','opacity:0.85',
-            'user-select:none','pointer-events:none'
-        ].join(';');
+            // 二重登録防止
+            if (pdoc.getElementById('zoomModal')) return;
 
-        var img = pdoc.createElement('img');
-        img.id = 'zoomModalImg';
-        img.style.cssText = [
-            'max-height:90vh','max-width:90vw',
-            'border-radius:8px',
-            'box-shadow:0 8px 48px rgba(0,0,0,0.95)'
-        ].join(';');
-        img.addEventListener('click', function(e) {
-            modal.style.display = 'none';
-        });
+            // モーダルDIV を親のbodyに追加
+            var modal = pdoc.createElement('div');
+            modal.id = 'zoomModal';
+            modal.style.cssText = [
+                'display:none','position:fixed','inset:0',
+                'background:rgba(0,0,0,0.88)',
+                'z-index:2147483647',
+                'justify-content:center','align-items:center',
+                'cursor:zoom-out'
+            ].join(';');
+            modal.addEventListener('click', function() {
+                modal.style.display = 'none';
+            });
 
-        modal.appendChild(hint);
-        modal.appendChild(img);
-        pdoc.body.appendChild(modal);
+            var hint = pdoc.createElement('span');
+            hint.textContent = '✕  クリックして閉じる';
+            hint.style.cssText = [
+                'position:fixed','top:16px','right:24px',
+                'color:#fff','font-size:16px',
+                'font-family:sans-serif','opacity:0.85',
+                'user-select:none','pointer-events:none'
+            ].join(';');
 
-        // postMessage リスナーを親ウィンドウに登録
-        parent.addEventListener('message', function(e) {
-            if (e.data && e.data.type === 'zoomImage') {
-                img.src = e.data.src;
-                modal.style.display = 'flex';
-            }
-        });
-    })();
-    </script>
-    """, height=0)
+            var img = pdoc.createElement('img');
+            img.id = 'zoomModalImg';
+            img.style.cssText = [
+                'width: 95vw','height: 95vh', /* 画面いっぱいに拡大 */
+                'object-fit: contain', /* アスペクト比を維持しつつ限界まで大きく */
+                'border-radius:4px',
+                'box-shadow:0 8px 64px rgba(0,0,0,0.9)',
+                'transition: transform 0.2s ease'
+            ].join(';');
+            img.addEventListener('click', function(e) {
+                modal.style.display = 'none';
+            });
 
-    # --- データの表示 (アコーディオン型リスト) ---
-    st.subheader("📋 作品一覧")
-    st.markdown(f"**全 {len(df)} 作品**")
+            modal.appendChild(hint);
+            modal.appendChild(img);
+            pdoc.body.appendChild(modal);
 
-    # リスト表示領域
-    for idx, row in df.iterrows():
-        disp_title = row['title']
-        disp_rating = row['rating']
-        
-        with st.container(border=True):
-            # 画像をさらに小さくし、右端にボタン用のカラムを追加 (画像1: 情報7: ボタン2.5の比率)
-            det_img_col, det_info_col, det_btn_col = st.columns([1, 7, 2.5], gap="medium")
+            // postMessage リスナーを親ウィンドウに登録
+            parent.addEventListener('message', function(e) {
+                if (e.data && e.data.type === 'zoomImage') {
+                    img.src = e.data.src;
+                    modal.style.display = 'flex';
+                }
+            });
+        })();
+        </script>
+        """, height=0)
+
+        st.subheader("📋 作品一覧")
+        st.markdown(f"**全 {len(df)} 作品**")
+
+        # リスト表示領域
+        for idx, row in df.iterrows():
+            disp_title = row['title']
+            disp_rating = row['rating']
+            
+            with st.container(border=True):
+                # 画像の大きさを維持しつつカラム比率を戻す (1.1 : 7.4 : 1.5)
+                det_img_col, det_info_col, det_btn_col = st.columns([1.1, 7.4, 1.5], gap="small")
             
             with det_img_col:
                 img_path = row.get("image_url")
@@ -472,10 +533,12 @@ def main():
 
             
             with det_info_col:
-                st.markdown(f"##### **{disp_title}**")
-                st.markdown(f"⭐ **{disp_rating}** &nbsp;&nbsp;|&nbsp;&nbsp; 🗓️ **公開日:** {row['release_date']}")
-                st.markdown("**📖 あらすじ**", unsafe_allow_html=True)
-                st.write(row['synopsis'])
+                # CSS装飾用のマーカーをタイトルと一体化させ、無駄な縦スペースを作らない。HTMLタグを使ってパースエラーを防ぐ
+                st.markdown(f'<div class="anime-card-marker" style="display:none"></div><h3 class="anime-title">{disp_title}</h3>', unsafe_allow_html=True)
+                st.markdown(f'<div class="anime-meta">⭐ <b>{disp_rating}</b> &nbsp;&nbsp;|&nbsp;&nbsp; 🗓️ <b>公開日:</b> {row["release_date"]}</div>', unsafe_allow_html=True)
+                # あらすじを大きめのフォントで表示
+                synopsis = row['synopsis']
+                st.markdown(f'<div class="synopsis-text">{synopsis}</div>', unsafe_allow_html=True)
                 
             with det_btn_col:
                 # Googleボタンを廃止し、残りのボタンを縦に並べる
