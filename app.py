@@ -11,6 +11,7 @@ import hashlib
 import re
 from playwright.async_api import async_playwright
 import base64
+import urllib.parse
 
 
 # --- セキュリティについて ---
@@ -267,14 +268,22 @@ async def scrape_page(context, url, img_session):
             synopsis = (await synopsis_el.inner_text()).replace(">>続きを読む", "").strip() if synopsis_el else "あらすじ情報なし"
             
             vod_el = await card.query_selector('a[href*="amazon.co.jp"]')
-            vod_link = await vod_el.get_attribute('href') if vod_el else ""
+            vod_link = ""
+            is_prime_unlimited = False
+            if vod_el:
+                vod_link = await vod_el.get_attribute('href')
+                # リンク内のテキストをチェックして「見放題」が含まれているか判定
+                inner_text = await vod_el.inner_text()
+                if "見放題" in inner_text:
+                    is_prime_unlimited = True
             
             # 画像ダウンロード
             local_path = await download_image(img_session, image_url, IMG_DIR)
             
             return {
                 "title": title, "release_date": release_date, "rating": rating,
-                "image_url": local_path or image_url, "synopsis": synopsis, "vod_link": vod_link
+                "image_url": local_path or image_url, "synopsis": synopsis, "vod_link": vod_link,
+                "is_prime_unlimited": is_prime_unlimited
             }
 
         # 全カードを並列処理
@@ -541,17 +550,21 @@ def main():
                 st.markdown(f'<div class="synopsis-text">{synopsis}</div>', unsafe_allow_html=True)
                 
             with det_btn_col:
-                # Googleボタンを廃止し、残りのボタンを縦に並べる
-                if row.get('vod_link') and 'amazon' in str(row['vod_link']).lower():
+                # Prime Videoボタンの制御
+                has_amazon = (row.get('vod_link') and 'amazon' in str(row['vod_link']).lower())
+                is_unlimited = row.get('is_prime_unlimited', False)
+
+                if has_amazon and is_unlimited:
                     if st.button("Prime Video 🛒", key=f"pv_{idx}", use_container_width=True, type="primary"):
                         webbrowser.open_new(row['vod_link'])
                 else:
-                    st.button("Prime Video なし", key=f"pv_{idx}", use_container_width=True, disabled=True)
+                    st.button("Prime Video なし", key=f"pv_none_{idx}", use_container_width=True, disabled=True)
                 
+                # YouTube検索
+                search_query = f"{disp_title} 公式 予告 PV"
+                youtube_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(search_query)}"
                 if st.button("YouTube検索 🔍", key=f"yt_{idx}", use_container_width=True):
-                    import urllib.parse
-                    q = urllib.parse.quote(f"{row['title']} 公式 PV")
-                    webbrowser.open_new(f"https://www.youtube.com/results?search_query={q}")
+                    webbrowser.open_new(youtube_url)
 
 if __name__ == "__main__":
     main()
