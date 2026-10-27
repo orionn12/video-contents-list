@@ -2,22 +2,21 @@ import streamlit as st
 import pandas as pd
 import json
 import os
-import webbrowser
 import asyncio
 import sys
 import subprocess
 import requests
-import hashlib
 import re
 from playwright.async_api import async_playwright
-import base64
-import urllib.parse
+import html
 
 
 # --- セキュリティについて ---
-# YouTubeの動画特定に使用しているPlaywrightは、常に「シークレットモード」と同様の
-# クリーンな状態で起動されます。お使いのブラウザのCookieやGoogleアカウント情報には 
-# 一切アクセスできませんので、アカウントの安全性は確保されています。
+# Filmarksの取得に使うPlaywrightは、常に「シークレットモード」と同様の
+# クリーンな状態で起動されます。お使いのブラウザのCookieやGoogleアカウント情報には
+# 一切アクセスしません。
+# U-NEXTのマイリスト追加だけは、このアプリ専用のプロファイル（unext_profile フォルダ）に
+# U-NEXTのログイン状態を保存して使います。ログアウトしたいときはこのフォルダを削除してください。
 
 # --- 実行ボタン（再生ボタン）対応 ---
 if not st.runtime.exists():
@@ -29,14 +28,33 @@ if not st.runtime.exists():
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "movies_data.json")
 IMG_DIR = os.path.join(BASE_DIR, "images")
+UNEXT_PROFILE_DIR = os.path.join(BASE_DIR, "unext_profile")
+UNEXT_MYLIST_BTN = '[data-testid="videoMainSection-stage-mylist"]'
+UNEXT_ADD_LABEL = "マイリストに追加"
 
 if not os.path.exists(IMG_DIR):
     os.makedirs(IMG_DIR)
 
+# --- ページ設定 ---
 st.set_page_config(
     page_title="映像作品管理ダッシュボード",
     page_icon="🎬",
     layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+# --- ウィンドウ最大化のJS (ブラウザの制限内で試行) ---
+import streamlit.components.v1 as components
+components.html(
+    """
+    <script>
+    setTimeout(() => {
+        window.parent.moveTo(0, 0);
+        window.parent.resizeTo(screen.availWidth, screen.availHeight);
+    }, 200);
+    </script>
+    """,
+    height=0,
 )
 
 # --- カスタムCSS ---
@@ -50,13 +68,13 @@ st.markdown("""
     }
     /* --- 隙間ゼロのプロフェッショナル・カードレイアウト --- */
     .anime-card-marker { display: none; }
-    
+
     /* アニメカードのみ、外枠のパディングをゼロにして画像を左・上下に密着させる */
     [data-testid="stVerticalBlockBorderWrapper"]:has(.anime-card-marker) {
         padding: 0 !important;
-        overflow: hidden !important; 
+        overflow: hidden !important;
     }
-    
+
     /* 第一カラム（画像）の幅を明確に固定し、背景を暗くしてポスター感を出す */
     div[data-testid="stHorizontalBlock"]:has(.anime-card-marker) > div:nth-child(1) {
         min-width: 145px !important;
@@ -65,7 +83,7 @@ st.markdown("""
         flex: 0 0 145px !important;
         background-color: #111;
     }
-    
+
     /* 情報カラムとボタンカラムに手動で余白を足してテキストの窮屈さを防ぐ */
     div[data-testid="stHorizontalBlock"]:has(.anime-card-marker) > div:nth-child(2) {
         padding-top: 1.2rem !important;
@@ -75,8 +93,18 @@ st.markdown("""
     div[data-testid="stHorizontalBlock"]:has(.anime-card-marker) > div:nth-child(3) {
         padding: 1.2rem 1.2rem 1.2rem 0 !important;
     }
-    
+
     /* --- スペースを有効活用する強弱の効いたタイポグラフィ --- */
+    img.zoom-thumb {
+        width: 100%;
+        object-fit: cover; /* 枠にぴったり合わせる */
+        display: block;
+        cursor: zoom-in;
+        transition: opacity 0.3s ease;
+    }
+    img.zoom-thumb:hover {
+        opacity: 0.8;
+    }
     .anime-title {
         font-size: 2.3rem !important; /* さらに大きくしてインパクトを最大化 */
         font-weight: 850;
@@ -157,99 +185,40 @@ def save_data(new_data):
         json.dump(new_data, f, ensure_ascii=False, indent=2)
     return len(new_data), 0
 
-@st.cache_data
-def get_image_base64(path):
-    """ローカル画像をBase64文字列に変換する（キャッシュ付き）"""
-    if not path or not os.path.exists(path):
-        return ""
-    try:
-        with open(path, "rb") as f:
-            return base64.b64encode(f.read()).decode()
-    except:
-        return ""
-
-def render_zoomable_image(img_b64, height=210):
-    """画像サムネイルを表示。クリック時に親ページへpostMessageで通知する"""
-    if not img_b64:
+def render_zoomable_image(img_url, height=210):
+    """画像サムネイルを表示。クリックで拡大するのは親ページに注入したスクリプトが担当する。
+    （作品ごとにiframeを作ると300件で画面が固まり、ボタンが反応しなくなるため<img>で直接表示する）"""
+    if not img_url:
         st.write("📷 No Image")
         return
-
-    import streamlit.components.v1 as components
-    components.html(f"""
-    <style>
-        body {{ margin:0; padding:0; background:transparent; overflow:hidden; }}
-        img {{
-            width: 100%;
-            height: 100%;
-            max-height: {height}px;
-            object-fit: cover; /* 枠にぴったり合わせる */
-            display: block;
-            cursor: zoom-in;
-            background-color: transparent;
-            transition: opacity 0.3s ease, transform 0.3s ease;
-        }}
-        img:hover {{ 
-            opacity: 0.8;
-        }}
-    </style>
-    <div style="display: flex; justify-content: center; align-items: center; height: {height}px; width: 100%;">
-        <img src="data:image/jpeg;base64,{img_b64}"
-             onclick="window.parent.postMessage({{type:'zoomImage', src:this.src}}, '*')" />
-    </div>
-    """, height=height, scrolling=False)
-
+    st.markdown(f'<img class="zoom-thumb" src="{html.escape(img_url)}" loading="lazy" style="height:{height}px">', unsafe_allow_html=True)
 
 
 # --- スクレイピング関数 (Playwright / asyncio) ---
-import aiohttp
-
-async def download_image(session, image_url, img_dir):
-    """画像を非同期でダウンロードして保存する"""
-    if not image_url:
-        return ""
-    try:
-        img_ext = image_url.split('.')[-1].split('?')[0]
-        if len(img_ext) > 4: img_ext = "jpg"
-        img_name = hashlib.md5(image_url.encode()).hexdigest() + "." + img_ext
-        save_path = os.path.join(img_dir, img_name)
-        
-        if os.path.exists(save_path):
-            return save_path
-            
-        async with session.get(image_url, timeout=10) as response:
-            if response.status == 200:
-                content = await response.read()
-                with open(save_path, "wb") as f:
-                    f.write(content)
-                return save_path
-    except:
-        pass
-    return ""
-
-async def scrape_page(context, url, img_session):
+async def scrape_page(context, url):
     """1ページ分のデータをスクレイピングする"""
     page = await context.new_page()
     page_results = []
     try:
         # 画像なしで高速化（必要なら）
         await page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        
+
         # 画面下部へ一気にスクロール
         await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        await page.wait_for_timeout(1000) 
-        
+        await page.wait_for_timeout(1000)
+
         cards = await page.query_selector_all('.p-content-cassette')
-        
+
         # 1ページ内のカードを並列でメタデータ抽出・画像ダウンロード準備
         async def process_card(card):
             title_el = await card.query_selector('.p-content-cassette__title')
             if not title_el: return None
             title = (await title_el.inner_text()).strip()
-            
+
             # 画像URL取得
             img_el = await card.query_selector('.p-content-cassette__jacket img')
             image_url = await img_el.get_attribute('src') if img_el else ""
-            
+
             # メタデータ
             release_date = "不明"
             info_area = await card.query_selector('.p-content-cassette__other-info')
@@ -260,63 +229,61 @@ async def scrape_page(context, url, img_session):
                     if "公開日" in label_text or "上映日" in label_text:
                         date_val = await label.evaluate("el => el.nextElementSibling ? el.nextElementSibling.innerText : null")
                         if date_val: release_date = date_val.strip(); break
-            
+
             rating_el = await card.query_selector('.c-rating__score')
             rating = await rating_el.inner_text() if rating_el else "0"
-            
+
             synopsis_el = await card.query_selector('.p-content-cassette__synopsis-desc-text')
             synopsis = (await synopsis_el.inner_text()).replace(">>続きを読む", "").strip() if synopsis_el else "あらすじ情報なし"
-            
-            vod_el = await card.query_selector('a[href*="amazon.co.jp"]')
-            vod_link = ""
-            is_prime_unlimited = False
-            if vod_el:
-                vod_link = await vod_el.get_attribute('href')
-                # リンク内のテキストをチェックして「見放題」が含まれているか判定
-                inner_text = await vod_el.inner_text()
-                if "見放題" in inner_text:
-                    is_prime_unlimited = True
-            
-            # 画像ダウンロード
-            local_path = await download_image(img_session, image_url, IMG_DIR)
-            
+
+            # U-NEXTの配信状況（リンク文言に「見放題」「レンタル」が入っている）
+            unext_el = await card.query_selector('a[href*="unext.jp/title/"]')
+            unext_status = "なし"
+            unext_link = ""
+            if unext_el:
+                href = await unext_el.get_attribute('href') or ""
+                sid = re.search(r'/title/(SID\d+)', href)
+                # アフィリエイト用のパラメータを外した作品ページURLにする
+                unext_link = f"https://video.unext.jp/title/{sid.group(1)}" if sid else href
+                unext_status = "見放題" if "見放題" in await unext_el.inner_text() else "レンタル"
+
             return {
                 "title": title, "release_date": release_date, "rating": rating,
-                "image_url": local_path or image_url, "synopsis": synopsis, "vod_link": vod_link,
-                "is_prime_unlimited": is_prime_unlimited
+                "image_url": image_url, "synopsis": synopsis,
+                "unext_status": unext_status, "unext_link": unext_link
             }
 
         # 全カードを並列処理
         tasks = [process_card(c) for c in cards]
         processed = await asyncio.gather(*tasks)
         page_results = [r for r in processed if r]
-        
+
     except Exception as e:
         print(f"Error on page {url}: {e}")
     finally:
         await page.close()
     return page_results
 
-async def scrape_filmarks(year, category, progress_callback=None):
+async def scrape_filmarks(year, category, limit=300, progress_callback=None):
     year_str = str(year)
     decade = f"{year_str[:3]}0s"
     cat_map = {"アニメ": "list-anime", "映画": "list", "ドラマ": "list-drama"}
     base_url = f"https://filmarks.com/{cat_map[category]}/year/{decade}/{year}"
-    
+
     results = []
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36"
         )
-        
+
         # 1ページ目で総数を取得
         main_page = await context.new_page()
         total_count = 0
         try:
             await main_page.goto(base_url, wait_until="domcontentloaded")
             await main_page.wait_for_timeout(2000)
-            
+
             # アドウォール回避
             try:
                 btn = main_page.get_by_text("短い広告を視聴して")
@@ -339,59 +306,131 @@ async def scrape_filmarks(year, category, progress_callback=None):
 
         if total_count == 0: total_count = 24
         total_pages = (total_count + 23) // 24
-        
-        # --- セッション作成して画像取得を高速化 ---
-        async with aiohttp.ClientSession() as img_session:
-            # ページごとに並列実行
-            chunk_size = 3
-            for i in range(1, total_pages + 1, chunk_size):
-                if len(results) >= 300: break # 上限チェック
-                
-                page_tasks = []
-                for p_idx in range(i, min(i + chunk_size, total_pages + 1)):
-                    target_url = f"{base_url}?page={p_idx}"
-                    page_tasks.append(scrape_page(context, target_url, img_session))
-                
-                chunk_results = await asyncio.gather(*page_tasks)
-                for pr in chunk_results:
-                    results.extend(pr)
-                    # 途中でも300件に達したらカット
-                    if len(results) >= 300:
-                        results = results[:300]
-                        break
-                
-                # 進捗報告
-                if progress_callback:
-                    progress_callback(len(results), min(total_count, 300))
-            
+
+        # ページごとに並列実行
+        chunk_size = 3
+        for i in range(1, total_pages + 1, chunk_size):
+            if len(results) >= limit: break # 上限チェック
+
+            page_tasks = []
+            for p_idx in range(i, min(i + chunk_size, total_pages + 1)):
+                target_url = f"{base_url}?page={p_idx}"
+                page_tasks.append(scrape_page(context, target_url))
+
+            chunk_results = await asyncio.gather(*page_tasks)
+            for pr in chunk_results:
+                results.extend(pr)
+                # 途中でも上限に達したらカット
+                if len(results) >= limit:
+                    results = results[:limit]
+                    break
+
+            # 進捗報告
+            if progress_callback:
+                progress_callback(len(results), min(total_count, limit))
+
         await browser.close()
     return results
 
-# YouTube自動検索ロジックはセキュリティ・プライバシー配慮のため廃止しました
-# 代わりにユーザー自身のブラウザで直接検索を行うボタンを提供します
+# --- U-NEXT マイリスト操作 (アプリ専用プロファイルにログイン状態を保存) ---
+async def unext_login():
+    """ブラウザ画面を開いてU-NEXTにログインしてもらう。画面を閉じるまで待つ"""
+    async with async_playwright() as p:
+        context = await p.chromium.launch_persistent_context(
+            UNEXT_PROFILE_DIR, headless=False, locale="ja-JP", no_viewport=True
+        )
+        page = context.pages[0] if context.pages else await context.new_page()
+        await page.goto("https://account.unext.jp/login", wait_until="domcontentloaded")
+        await page.wait_for_event("close", timeout=0)
+        try:
+            await context.close()
+        except Exception:
+            pass
 
-def run_scraping(year, category):
+async def unext_add_mylist(url):
+    """作品ページのマイリストボタンを押す。
+    戻り値: "added" / "already" / "login" (未ログイン) / "unknown" """
+    async with async_playwright() as p:
+        context = await p.chromium.launch_persistent_context(
+            UNEXT_PROFILE_DIR, headless=True, locale="ja-JP"
+        )
+        try:
+            page = await context.new_page()
+            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            btn = page.locator(UNEXT_MYLIST_BTN).first
+            await btn.wait_for(timeout=30000)
+            # ログイン情報の読み込みでボタンの状態が切り替わるのを待つ
+            await page.wait_for_timeout(2500)
+            if await btn.get_attribute("aria-label") != UNEXT_ADD_LABEL:
+                return "already"
+            await btn.click()
+            login_modal = page.get_by_text("ログインが必要です")
+            for _ in range(20):
+                await page.wait_for_timeout(250)
+                if await login_modal.count() > 0 and await login_modal.first.is_visible():
+                    return "login"
+                if await btn.get_attribute("aria-label") != UNEXT_ADD_LABEL:
+                    return "added"
+            return "unknown"
+        finally:
+            await context.close()
+
+def run_async(coro):
+    """Streamlit(同期環境)から非同期処理を実行する"""
+    if sys.platform == 'win32':
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(coro)
+    finally:
+        loop.close()
+
+def add_to_unext_mylist(row, idx):
+    with st.spinner(f"「{row['title']}」をU-NEXTのマイリストに追加中..."):
+        try:
+            result = run_async(unext_add_mylist(row["unext_link"]))
+        except Exception as e:
+            st.session_state.unext_msg = ("error", f"マイリスト追加に失敗しました: {e}（ログイン画面を開いたままなら閉じてください）")
+            return
+    if result in ("added", "already"):
+        st.session_state.unext_added.add(idx)
+        msg = "マイリストに追加しました" if result == "added" else "すでにマイリストに入っています"
+        st.session_state.unext_msg = ("success", f"「{row['title']}」: {msg}")
+    elif result == "login":
+        st.session_state.unext_msg = ("warning", "U-NEXTにログインしていません。サイドバーの「U-NEXTにログイン」からログインしてください。")
+    else:
+        st.session_state.unext_msg = ("warning", f"「{row['title']}」: 追加できたか確認できませんでした。U-NEXTのマイリストで確かめてください。")
+
+MONTH_ALL = "すべて"
+# 月で絞り込むときは年の一覧を最後まで取得する（Filmarksに月別の一覧がないため）
+MONTH_SCRAPE_LIMIT = 2000
+
+def release_year_month(release_date):
+    """「2024年04月06日」形式の公開日から (年, 月) を取り出す（取れなければ None）"""
+    m = re.search(r'(\d{4})年\s*(\d{1,2})月', str(release_date))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+def run_scraping(year, category, month=MONTH_ALL):
     # 進捗表示用のプレースホルダ
     progress_bar = st.empty()
-    
+
     def update_progress(current, total):
         pct = min(100, int(current / total * 100))
         progress_bar.markdown(f"**Filmarksから {year}年 の {category} データを収集中... {pct}%取得完了 ({current}/{total})**")
 
-    # Streamlit(同期環境)からasyncioを実行するためのラッパー
+    limit = 300 if month == MONTH_ALL else MONTH_SCRAPE_LIMIT
     try:
-        import sys
-        if sys.platform == 'win32':
-            asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
-            
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         # コールバックを渡して実行
-        return loop.run_until_complete(scrape_filmarks(year, category, progress_callback=update_progress))
+        results = run_async(scrape_filmarks(year, category, limit=limit, progress_callback=update_progress))
     except Exception as e:
-        import traceback
         st.error(f"非同期処理の実行エラー: {str(e)}")
         return []
+    if month != MONTH_ALL:
+        # Filmarksの年は製作年なので、公開日の年と月の両方が一致する作品だけ残す
+        target = (int(year), int(month.rstrip("月")))
+        results = [r for r in results if release_year_month(r["release_date"]) == target]
+    return results
 
 
 def cleanup_images():
@@ -420,10 +459,28 @@ def main():
                 pass
         cleanup_images()
         st.session_state.app_initialized = True
-        
+
+    if "unext_added" not in st.session_state:
+        st.session_state.unext_added = set()
+
+    # -- サイドバー: U-NEXTログイン --
+    with st.sidebar:
+        st.markdown("### U-NEXT")
+        st.caption("マイリスト追加を使う前に一度だけログインしてください。ログインが終わったら、開いたブラウザ画面を閉じると保存されます。")
+        if st.button("U-NEXTにログイン 🔑", use_container_width=True):
+            with st.spinner("ブラウザ画面でログインし、終わったら画面を閉じてください..."):
+                try:
+                    run_async(unext_login())
+                    st.success("ログイン状態を保存しました")
+                except Exception as e:
+                    st.error(f"ログイン画面を開けませんでした: {e}")
+
     # -- データ取得 --
     data = load_data()
-    df = pd.DataFrame(data) if data else pd.DataFrame(columns=["title", "release_date", "rating", "synopsis", "vod_link"])
+    df = pd.DataFrame(data) if data else pd.DataFrame(columns=["title", "release_date", "rating", "synopsis", "unext_status", "unext_link"])
+    if "unext_status" not in df.columns:
+        df["unext_status"] = "なし"
+        df["unext_link"] = ""
 
     # -- 上部コントロールバー --
     # -- メインコンテンツを単一のコンテナにまとめて幅を揃える --
@@ -431,24 +488,27 @@ def main():
         # -- 上部コントロールバー --
         if "expander_open" not in st.session_state:
             st.session_state.expander_open = True
-            
+
         with st.expander("🌐 新規データ取得", expanded=st.session_state.expander_open):
             with st.form("scrape_form"):
-                col1, col2, col3 = st.columns([1, 1, 2])
+                col1, col_m, col2, col3 = st.columns([1, 1, 1, 1.5])
                 with col1:
                     target_year = st.number_input("取得する年", min_value=1950, max_value=2050, value=2025)
+                with col_m:
+                    target_month = st.selectbox("公開月", [MONTH_ALL] + [f"{m}月" for m in range(1, 13)])
                 with col2:
                     target_category = st.selectbox("カテゴリ", ["アニメ", "映画", "ドラマ"])
                 with col3:
                     st.write("") # スペース調整用
                     st.write("")
                     submit_btn = st.form_submit_button("取得開始 🚀")
-                    
+
                 if submit_btn:
                     # 検索開始前に古い画像をクリア
                     cleanup_images()
-                    
-                    new_data = run_scraping(target_year, target_category)
+                    st.session_state.unext_added = set()
+
+                    new_data = run_scraping(target_year, target_category, target_month)
                     if new_data:
                         added, updated = save_data(new_data)
                         st.success(f"取得完了: 新規 {added} 件 / 更新 {updated} 件")
@@ -512,10 +572,11 @@ def main():
             modal.appendChild(img);
             pdoc.body.appendChild(modal);
 
-            // postMessage リスナーを親ウィンドウに登録
-            parent.addEventListener('message', function(e) {
-                if (e.data && e.data.type === 'zoomImage') {
-                    img.src = e.data.src;
+            // サムネイル(img.zoom-thumb)のクリックを親ページでまとめて受け取る
+            pdoc.addEventListener('click', function(e) {
+                var t = e.target;
+                if (t && t.classList && t.classList.contains('zoom-thumb')) {
+                    img.src = t.src;
                     modal.style.display = 'flex';
                 }
             });
@@ -524,23 +585,26 @@ def main():
         """, height=0)
 
         st.subheader("📋 作品一覧")
-        st.markdown(f"**全 {len(df)} 作品**")
+        counts = df["unext_status"].value_counts()
+        st.markdown(f"**全 {len(df)} 作品**　（U-NEXT 見放題 {counts.get('見放題', 0)} / レンタル {counts.get('レンタル', 0)} / なし {counts.get('なし', 0)}）")
+
+        if "unext_msg" in st.session_state:
+            level, msg = st.session_state.pop("unext_msg")
+            getattr(st, level)(msg)
 
         # リスト表示領域
         for idx, row in df.iterrows():
             disp_title = row['title']
             disp_rating = row['rating']
-            
+
             with st.container(border=True):
                 # 画像の大きさを維持しつつカラム比率を戻す (1.1 : 7.4 : 1.5)
                 det_img_col, det_info_col, det_btn_col = st.columns([1.1, 7.4, 1.5], gap="small")
-            
-            with det_img_col:
-                img_path = row.get("image_url")
-                img_b64 = get_image_base64(img_path) if img_path else ""
-                render_zoomable_image(img_b64)
 
-            
+            with det_img_col:
+                render_zoomable_image(row.get("image_url"))
+
+
             with det_info_col:
                 # CSS装飾用のマーカーをタイトルと一体化させ、無駄な縦スペースを作らない。HTMLタグを使ってパースエラーを防ぐ
                 st.markdown(f'<div class="anime-card-marker" style="display:none"></div><h3 class="anime-title">{disp_title}</h3>', unsafe_allow_html=True)
@@ -548,23 +612,18 @@ def main():
                 # あらすじを大きめのフォントで表示
                 synopsis = row['synopsis']
                 st.markdown(f'<div class="synopsis-text">{synopsis}</div>', unsafe_allow_html=True)
-                
-            with det_btn_col:
-                # Prime Videoボタンの制御
-                has_amazon = (row.get('vod_link') and 'amazon' in str(row['vod_link']).lower())
-                is_unlimited = row.get('is_prime_unlimited', False)
 
-                if has_amazon and is_unlimited:
-                    if st.button("Prime Video 🛒", key=f"pv_{idx}", use_container_width=True, type="primary"):
-                        webbrowser.open_new(row['vod_link'])
+            with det_btn_col:
+                # U-NEXT: 見放題だけマイリスト追加ボタンを出す
+                unext_status = row.get('unext_status') or "なし"
+                if unext_status == "見放題":
+                    if idx in st.session_state.unext_added:
+                        st.button("✅ マイリスト追加済み", key=f"un_done_{idx}", use_container_width=True, disabled=True)
+                    elif st.button("U-NEXT 見放題 ➕ マイリスト", key=f"un_add_{idx}", use_container_width=True, type="primary"):
+                        add_to_unext_mylist(row, idx)
+                        st.rerun()
                 else:
-                    st.button("Prime Video なし", key=f"pv_none_{idx}", use_container_width=True, disabled=True)
-                
-                # YouTube検索
-                search_query = f"{disp_title} 公式 予告 PV"
-                youtube_url = f"https://www.youtube.com/results?search_query={urllib.parse.quote(search_query)}"
-                if st.button("YouTube検索 🔍", key=f"yt_{idx}", use_container_width=True):
-                    webbrowser.open_new(youtube_url)
+                    st.button(f"U-NEXT {unext_status}", key=f"un_none_{idx}", use_container_width=True, disabled=True)
 
 if __name__ == "__main__":
     main()
